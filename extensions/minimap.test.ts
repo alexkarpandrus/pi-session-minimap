@@ -1120,6 +1120,27 @@ test("settled semantic threads are not shown as active work", () => {
   assert.equal(minimapStatus(false, false), "idle");
 });
 
+test("custom-message runs do not start a user milestone", () => {
+  type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+  const handlers = new Map<string, Handler>();
+  minimapExtension({
+    registerCommand: () => {},
+    registerShortcut: () => {},
+    on: (event: string, handler: Handler) => handlers.set(event, handler),
+  } as unknown as ExtensionAPI);
+  const beforeStart = handlers.get("before_agent_start");
+  assert.ok(beforeStart);
+  const ctx = {
+    sessionManager: { getBranch: () => assert.fail("Custom messages must not start a user milestone") },
+  } as unknown as ExtensionContext;
+
+  assert.doesNotThrow(() => beforeStart({
+    type: "before_agent_start",
+    messageType: "custom",
+    message: { role: "custom", customType: "background-result", content: "Continue the current task", display: false, timestamp: 1 },
+  }, ctx));
+});
+
 test("session_start reconciles pending activity without blocking", async () => {
   type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
   type Completion = {
