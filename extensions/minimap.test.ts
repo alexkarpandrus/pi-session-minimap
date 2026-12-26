@@ -16,36 +16,37 @@ import {
   type OverlayHandle,
   type TUI,
 } from "@earendil-works/pi-tui";
-import minimapExtension, {
-  alignScrollStart,
+import minimapExtension from "./minimap.ts";
+import {
   categorizeError,
   collectStats,
   collectContextResets,
-  compactMetrics,
-  contextRangeLabel,
-  dashboardContextLabel,
   conciseStep,
-  entriesAfter,
-  elapsedLabel,
   extractSkills,
   failureReview,
   isStandaloneSkillInjection,
   isConsequentialDecision,
+  readableGoal,
+  requestText,
+} from "./minimap/diagnostics.ts";
+import { decideMilestoneBoundary } from "./minimap/jev.ts";
+import {
+  alignScrollStart,
+  compactMetrics,
+  contextRangeLabel,
+  dashboardContextLabel,
+  elapsedLabel,
   minimapHeight,
   minimapOverlayOptions,
   minimapStatus,
   meterBar,
-  parseTailPlan,
-  readableGoal,
-  restoreSavedState,
   scrollWindow,
   sessionEfficiency,
   trailingFailureStreak,
   wrapStepSummary,
-} from "./minimap.ts";
-import { LIVE_DIRECTION_SYSTEM_PROMPT, buildTranscript, splitPendingActivity } from "./minimap/summary.ts";
-import { decideMilestoneBoundary } from "./minimap/jev.ts";
-import { requestText } from "./minimap/diagnostics.ts";
+} from "./minimap/pane.ts";
+import { entriesAfter, restoreSavedState, STATE_ENTRY_TYPE, type MinimapStep } from "./minimap/state.ts";
+import { LIVE_DIRECTION_SYSTEM_PROMPT, buildTranscript, parseTailPlan, splitPendingActivity } from "./minimap/summary.ts";
 
 // Lifecycle tests must not use the operator's optional paid Jev gate.
 delete process.env.PI_MINIMAP_JEV;
@@ -496,6 +497,26 @@ test("malformed persisted minimap entries are ignored", () => {
 
   assert.deepEqual(restoreSavedState(branch), { steps: [], open: undefined });
   assert.equal(collectStats(branch).summaryTokens, 0);
+});
+
+test("replay still replaces settled milestones from older checkpoints", () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const throughEntryId = manager.appendMessage({ role: "user", content: "Check replay", timestamp: 1 });
+  const context = { tokens: null, percent: null };
+  const callUsage = { ...usage(0, 0), cost: 0 };
+  const step = (summary: string): MinimapStep => ({
+    version: 1, throughEntryId, summary, tools: {}, decisions: [], errors: 0,
+    usage: callUsage, contextStart: context, contextEnd: context, createdAt: 1,
+  });
+  const checkpoint = (replaceCount: number, ...steps: MinimapStep[]) =>
+    manager.appendCustomEntry(STATE_ENTRY_TYPE, { version: 1, callUsage, revision: { replaceCount, steps } });
+
+  checkpoint(0, step("Keep first"), step("Replace second"));
+  checkpoint(1, step("Updated second"));
+  checkpoint(0, step("Append third"));
+  assert.deepEqual(restoreSavedState(manager.getBranch()).steps.map(({ summary }) => summary), [
+    "Keep first", "Updated second", "Append third",
+  ]);
 });
 
 test("long minimap text wraps fully instead of clipping", () => {

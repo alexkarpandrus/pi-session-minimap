@@ -44,42 +44,7 @@ import {
 } from "./minimap/summary.ts";
 import { MinimapPane, minimapOverlayOptions } from "./minimap/pane.ts";
 
-export {
-  categorizeError,
-  collectContextResets,
-  collectStats,
-  conciseStep,
-  extractSkills,
-  failureReview,
-  isConsequentialDecision,
-  isStandaloneSkillInjection,
-  readableGoal,
-} from "./minimap/diagnostics.ts";
-export {
-  entriesAfter,
-  restoreSavedState,
-  type ContextReset,
-  type MinimapStep,
-} from "./minimap/state.ts";
-export {
-  SUMMARY_SYSTEM_PROMPT,
-  parseTailPlan,
-} from "./minimap/summary.ts";
-export {
-  alignScrollStart,
-  compactMetrics,
-  contextRangeLabel,
-  dashboardContextLabel,
-  elapsedLabel,
-  meterBar,
-  minimapHeight,
-  minimapOverlayOptions,
-  minimapStatus,
-  scrollWindow,
-  sessionEfficiency,
-  trailingFailureStreak,
-  wrapStepSummary,
-} from "./minimap/pane.ts";
+type PendingCheckpoint = MinimapStateData & { revision?: { replaceCount: 0 } };
 
 export default function minimapExtension(pi: ExtensionAPI) {
   const promptLabel = (text: string) => readableGoal(requestText(text)) || "User request";
@@ -103,7 +68,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
   let pendingPersistence:
     | {
         generation: number;
-        data: MinimapStateData;
+        data: PendingCheckpoint;
         current: ViewState["current"];
         direction?: { throughEntryId: string | undefined; label: string | undefined; evidence?: TitleEvidence } | undefined;
       }
@@ -149,8 +114,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
     }
     pi.appendEntry(STATE_ENTRY_TYPE, pending.data);
     if (pending.data.revision) {
-      const { replaceCount, steps } = pending.data.revision;
-      state.steps.splice(state.steps.length - replaceCount, replaceCount, ...steps);
+      state.steps.push(...pending.data.revision.steps);
       state.open = pending.data.open;
     }
     if (pending.direction) {
@@ -166,7 +130,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
   };
 
   const persist = (
-    data: MinimapStateData,
+    data: PendingCheckpoint,
     direction?: { throughEntryId: string | undefined; label: string | undefined; evidence?: TitleEvidence },
   ) => {
     if (pendingPersistence?.generation === branchGeneration && data.usageOnly) {
@@ -604,7 +568,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
         ? state.steps[settledPrefixCount - 1]?.throughEntryId
         : undefined;
     const { completed, open } = reconcileTail(branch, boundary, sources, plan);
-    const data: MinimapStateData = {
+    const data: PendingCheckpoint = {
       version: STEP_VERSION,
       open,
       revision: {
