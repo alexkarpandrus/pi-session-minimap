@@ -720,6 +720,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", (event, ctx) => {
+    if (event.messageType === "custom") return;
     cancelDirectionUpdate();
     directionThroughEntryId = ctx.sessionManager.getBranch().at(-1)?.id;
     runContextStart = snapshotContext(ctx);
