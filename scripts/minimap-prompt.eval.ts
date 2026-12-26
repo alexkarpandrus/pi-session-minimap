@@ -1,6 +1,6 @@
 import { pathToFileURL } from "node:url";
 
-import { SUMMARY_SYSTEM_PROMPT, parseTailPlan } from "../extensions/minimap.ts";
+import { SUMMARY_SYSTEM_PROMPT, parseTailPlan } from "../extensions/minimap/summary.ts";
 
 interface Scenario {
   name: string;

@@ -1,7 +1,6 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
-  SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import type { OverlayHandle } from "@earendil-works/pi-tui";
 import {
@@ -45,42 +44,7 @@ import {
 } from "./minimap/summary.ts";
 import { MinimapPane, minimapOverlayOptions } from "./minimap/pane.ts";
 
-export {
-  categorizeError,
-  collectContextResets,
-  collectStats,
-  conciseStep,
-  extractSkills,
-  failureReview,
-  isConsequentialDecision,
-  isStandaloneSkillInjection,
-  readableGoal,
-} from "./minimap/diagnostics.ts";
-export {
-  entriesAfter,
-  restoreSavedState,
-  type ContextReset,
-  type MinimapStep,
-} from "./minimap/state.ts";
-export {
-  SUMMARY_SYSTEM_PROMPT,
-  parseTailPlan,
-} from "./minimap/summary.ts";
-export {
-  alignScrollStart,
-  compactMetrics,
-  contextRangeLabel,
-  dashboardContextLabel,
-  elapsedLabel,
-  meterBar,
-  minimapHeight,
-  minimapOverlayOptions,
-  minimapStatus,
-  scrollWindow,
-  sessionEfficiency,
-  trailingFailureStreak,
-  wrapStepSummary,
-} from "./minimap/pane.ts";
+type PendingCheckpoint = MinimapStateData & { revision?: { replaceCount: 0 } };
 
 export default function minimapExtension(pi: ExtensionAPI) {
   const promptLabel = (text: string) => readableGoal(requestText(text)) || "User request";
@@ -104,7 +68,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
   let pendingPersistence:
     | {
         generation: number;
-        data: MinimapStateData;
+        data: PendingCheckpoint;
         current: ViewState["current"];
         direction?: { throughEntryId: string | undefined; label: string | undefined; evidence?: TitleEvidence } | undefined;
       }
@@ -141,36 +105,16 @@ export default function minimapExtension(pi: ExtensionAPI) {
     state.open = restored.open;
   };
 
-  const appendPersistedState = (
-    ctx: ExtensionContext,
-    data: MinimapStateData,
-  ) => {
-    // The extension API is read-only, but pi uses a SessionManager at runtime and
-    // mutates its leaf before a failed append returns. Roll that mutation back.
-    const mutableSessionManager = ctx.sessionManager as SessionManager;
-    const previousLeaf = ctx.sessionManager.getBranch().at(-1)?.id;
-    try {
-      pi.appendEntry(STATE_ENTRY_TYPE, data);
-    } catch (error) {
-      if (ctx.sessionManager.getBranch().at(-1)?.id !== previousLeaf) {
-        if (previousLeaf) mutableSessionManager.branch(previousLeaf);
-        else mutableSessionManager.resetLeaf();
-      }
-      throw error;
-    }
-  };
-
-  const flushPersistence = (ctx: ExtensionContext) => {
+  const flushPersistence = () => {
     const pending = pendingPersistence;
     if (!pending) return;
     if (pending.generation !== branchGeneration) {
       pendingPersistence = undefined;
       return;
     }
-    appendPersistedState(ctx, pending.data);
+    pi.appendEntry(STATE_ENTRY_TYPE, pending.data);
     if (pending.data.revision) {
-      const { replaceCount, steps } = pending.data.revision;
-      state.steps.splice(state.steps.length - replaceCount, replaceCount, ...steps);
+      state.steps.push(...pending.data.revision.steps);
       state.open = pending.data.open;
     }
     if (pending.direction) {
@@ -186,19 +130,18 @@ export default function minimapExtension(pi: ExtensionAPI) {
   };
 
   const persist = (
-    ctx: ExtensionContext,
-    data: MinimapStateData,
+    data: PendingCheckpoint,
     direction?: { throughEntryId: string | undefined; label: string | undefined; evidence?: TitleEvidence },
   ) => {
     if (pendingPersistence?.generation === branchGeneration && data.usageOnly) {
       addUsage(pendingPersistence.data.callUsage, data.callUsage);
-      flushPersistence(ctx);
+      flushPersistence();
       return;
     }
     if (pendingPersistence?.generation === branchGeneration)
       addUsage(data.callUsage, pendingPersistence.data.callUsage);
     pendingPersistence = { generation: branchGeneration, data, direction, current: state.current };
-    flushPersistence(ctx);
+    flushPersistence();
   };
 
   const startStep = (
@@ -232,13 +175,13 @@ export default function minimapExtension(pi: ExtensionAPI) {
         decisions: [],
       },
     );
-    persist(ctx, {
+    persist({
       version: STEP_VERSION, revision: { replaceCount: 0, steps: completed }, open, callUsage,
     }, direction);
   };
 
   const captureSteering = (ctx: ExtensionContext) => {
-    flushPersistence(ctx);
+    flushPersistence();
     const branch = ctx.sessionManager.getBranch();
     const pending = entriesAfter(branch, state.open?.throughEntryId ?? state.steps.at(-1)?.throughEntryId);
     for (const [index, entry] of pending.entries()) {
@@ -334,7 +277,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
       const callUsage = usageSnapshot(response.usage);
       // A stale title does not invalidate billed usage from the same branch.
       if (controller.signal.aborted || state.current !== current) {
-        persist(ctx, { version: STEP_VERSION, usageOnly: true, callUsage });
+        persist({ version: STEP_VERSION, usageOnly: true, callUsage });
         return;
       }
       const text = textContent(response.content).trim();
@@ -349,11 +292,11 @@ export default function minimapExtension(pi: ExtensionAPI) {
         const { open } = reconcileTail(ctx.sessionManager.getBranch(), state.steps.at(-1)?.throughEntryId,
           [{ ...state.open, throughEntryId: throughEntryId ?? state.open.throughEntryId, contextEnd: snapshotContext(ctx), evidence }],
           { groups: [{ sources: ["CURRENT"], summary: label }], decisions: [] });
-        persist(ctx, { version: STEP_VERSION, revision: { replaceCount: 0, steps: [] }, open, callUsage }, direction);
+        persist({ version: STEP_VERSION, revision: { replaceCount: 0, steps: [] }, open, callUsage }, direction);
       } else if (label && label !== current.label && throughEntryId) {
         startStep(ctx, label, throughEntryId, directionThroughEntryId, callUsage, direction);
       } else {
-        persist(ctx, { version: STEP_VERSION, usageOnly: true, callUsage }, direction);
+        persist({ version: STEP_VERSION, usageOnly: true, callUsage }, direction);
       }
     } catch {
       if (pendingPersistence && ctx.hasUI)
@@ -473,11 +416,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
     try {
       const current = openAtStart;
       let boundaryDecision: MilestoneBoundaryDecision = "uncertain";
-      const apiKey =
-        process.env.PI_MINIMAP_JEV === "1"
-          ? process.env.TYPESAFE_API_KEY
-          : undefined;
-      if (current && !rebuildingOpen && apiKey) {
+      if (current && !rebuildingOpen && process.env.PI_MINIMAP_JEV === "1") {
         boundaryDecision = await decideMilestoneBoundary(
           {
             currentMilestone: current.summary,
@@ -488,13 +427,11 @@ export default function minimapExtension(pi: ExtensionAPI) {
               ),
             ),
           },
-          {
-            apiKey,
-            signal: AbortSignal.any([
-              controller.signal,
-              AbortSignal.timeout(SUMMARY_TIMEOUT_MS),
-            ]),
-          },
+          ctx.modelRegistry,
+          AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(SUMMARY_TIMEOUT_MS),
+          ]),
         );
       }
 
@@ -573,12 +510,12 @@ export default function minimapExtension(pi: ExtensionAPI) {
       return false;
     }
     if (state.current !== summaryCurrent || state.open !== checkpointOpen || state.steps.length !== settledPrefixCount) {
-      persist(ctx, { version: STEP_VERSION, usageOnly: true, callUsage });
+      persist({ version: STEP_VERSION, usageOnly: true, callUsage });
       summaryRunning = false;
       return false;
     }
     if (!plan) {
-      persist(ctx, {
+      persist({
         version: STEP_VERSION,
         callUsage,
         usageOnly: true,
@@ -631,7 +568,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
         ? state.steps[settledPrefixCount - 1]?.throughEntryId
         : undefined;
     const { completed, open } = reconcileTail(branch, boundary, sources, plan);
-    const data: MinimapStateData = {
+    const data: PendingCheckpoint = {
       version: STEP_VERSION,
       open,
       revision: {
@@ -640,7 +577,7 @@ export default function minimapExtension(pi: ExtensionAPI) {
       },
       callUsage,
     };
-    persist(ctx, data);
+    persist(data);
     state.current = undefined;
     runContextStart = undefined;
     summaryRunning = false;

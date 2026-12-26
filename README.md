@@ -21,6 +21,8 @@
 
 ## Install
 
+Requires Pi `1.12.0` or newer.
+
 ```bash
 pi install npm:pi-session-minimap
 ```
@@ -83,7 +85,7 @@ The extension uses your selected pi model and stores compact revision metadata i
 
 ## Optional Jev boundary gate
 
-Set `PI_MINIMAP_JEV=1` and `TYPESAFE_API_KEY` in the environment before starting pi. Jev then classifies whether new activity merges into the current milestone. A confident merge skips the pi model call. A separate, uncertain, or failed Jev result uses the normal pi model summarizer, which still creates milestone titles and decisions.
+Set `PI_MINIMAP_JEV=1` and configure TypeSafe credentials in pi (`TYPESAFE_API_KEY` is supported). The extension calls `typesafe/jev-latest` through pi's native model registry. Jev then classifies whether new activity merges into the current milestone. A confident merge skips the pi model call. A separate, uncertain, unavailable, or failed Jev result uses the normal pi model summarizer, which still creates milestone titles and decisions.
 
 Jev requests send the current milestone title and new activity transcript to TypeSafe AI. TypeSafe bills those requests separately, and their usage is not included in minimap totals.
 

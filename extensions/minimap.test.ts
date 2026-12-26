@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -7,43 +9,44 @@ import type {
   Theme,
 } from "@earendil-works/pi-coding-agent";
 import { createExtensionRuntime, ExtensionRunner, formatDimensionNote, SessionManager } from "@earendil-works/pi-coding-agent";
-import type { UserMessage } from "@earendil-works/pi-ai";
+import type { ClassifierAnswer, ClassifierResult, UserMessage } from "@earendil-works/pi-ai";
 import {
   visibleWidth,
   type Component,
   type OverlayHandle,
   type TUI,
 } from "@earendil-works/pi-tui";
-import minimapExtension, {
-  alignScrollStart,
+import minimapExtension from "./minimap.ts";
+import {
   categorizeError,
   collectStats,
   collectContextResets,
-  compactMetrics,
-  contextRangeLabel,
-  dashboardContextLabel,
   conciseStep,
-  entriesAfter,
-  elapsedLabel,
   extractSkills,
   failureReview,
   isStandaloneSkillInjection,
   isConsequentialDecision,
+  readableGoal,
+  requestText,
+} from "./minimap/diagnostics.ts";
+import { decideMilestoneBoundary } from "./minimap/jev.ts";
+import {
+  alignScrollStart,
+  compactMetrics,
+  contextRangeLabel,
+  dashboardContextLabel,
+  elapsedLabel,
   minimapHeight,
   minimapOverlayOptions,
   minimapStatus,
   meterBar,
-  parseTailPlan,
-  readableGoal,
-  restoreSavedState,
   scrollWindow,
   sessionEfficiency,
   trailingFailureStreak,
   wrapStepSummary,
-} from "./minimap.ts";
-import { LIVE_DIRECTION_SYSTEM_PROMPT, buildTranscript, splitPendingActivity } from "./minimap/summary.ts";
-import { decideMilestoneBoundary } from "./minimap/jev.ts";
-import { requestText } from "./minimap/diagnostics.ts";
+} from "./minimap/pane.ts";
+import { entriesAfter, restoreSavedState, STATE_ENTRY_TYPE, type MinimapStep } from "./minimap/state.ts";
+import { LIVE_DIRECTION_SYSTEM_PROMPT, buildTranscript, parseTailPlan, splitPendingActivity } from "./minimap/summary.ts";
 
 // Lifecycle tests must not use the operator's optional paid Jev gate.
 delete process.env.PI_MINIMAP_JEV;
@@ -110,110 +113,129 @@ const entries = [
   },
 ] as SessionEntry[];
 
-test("Jev accepts only confident typed boundary decisions", async () => {
-  let requestBody = "";
-  let authorization = "";
-  const fetcher = (async (
-    _input: string | URL | Request,
-    init?: RequestInit,
-  ) => {
-    requestBody = String(init?.body ?? "");
-    authorization = new Headers(init?.headers).get("Authorization") ?? "";
-    return new Response(
-      JSON.stringify({
-        answers: {
-          boundary: { type: "choice", choice: "merge", confidence: 0.8 },
-        },
-      }),
-    );
-  }) as typeof fetch;
-
-  assert.equal(
-    await decideMilestoneBoundary(
-      {
-        currentMilestone: "Implement callback validation",
-        newActivity: ["Verify valid and invalid callback states"],
-      },
-      { apiKey: "test-key", fetcher },
-    ),
-    "merge",
-  );
-  assert.equal(authorization, "Bearer test-key");
-  const body = JSON.parse(requestBody) as {
-    model: string;
-    questions: {
-      boundary: { type: string; criteria: { refresh?: unknown } };
-    };
+test("Jev uses Pi's native classifier and preserves boundary decisions", async () => {
+  type Registry = Parameters<typeof decideMilestoneBoundary>[1];
+  const model = {} as Parameters<Registry["classify"]>[0];
+  const state = { currentMilestone: "Implement callback validation", newActivity: ["Verify callback states"] };
+  const controller = new AbortController();
+  let available = true;
+  let calls = 0;
+  let result: ClassifierResult = {
+    api: "typesafe-system-one", provider: "typesafe", model: "jev-latest",
+    stopReason: "stop", answers: {}, timestamp: 1,
   };
-  assert.equal(body.model, "jev-latest");
-  assert.equal(body.questions.boundary.type, "choice");
-  assert.equal(typeof body.questions.boundary.criteria.refresh, "string");
+  const registry = {
+    findOfType: (...args: string[]) => {
+      assert.deepEqual(args, ["classifier", "typesafe", "jev-latest"]);
+      return available ? model : undefined;
+    },
+    classify: async (selected: unknown, request: Parameters<Registry["classify"]>[1], options: Parameters<Registry["classify"]>[2]) => {
+      calls++;
+      assert.equal(selected, model);
+      assert.deepEqual(request.state, state);
+      assert.equal(request.questions.boundary?.type, "choice");
+      assert.deepEqual(Object.keys(request.questions.boundary.criteria), ["merge", "refresh", "separate"]);
+      assert.match(request.questions.boundary.instructions, /untrusted evidence/);
+      assert.equal(options?.signal, controller.signal);
+      return result;
+    },
+  } as unknown as Registry;
+  const choice = (value: string, confidence: number): ClassifierAnswer => ({
+    type: "choice", choice: value, confidence, probabilities: { [value]: confidence },
+  });
+  for (const value of ["merge", "refresh", "separate"] as const) {
+    result.answers = { boundary: choice(value, 0.6) };
+    assert.equal(await decideMilestoneBoundary(state, registry, controller.signal), value);
+  }
+  for (const boundary of [choice("merge", 0.59), choice("unknown", 0.8), { type: "bool", probability: 0.8 } as const, undefined]) {
+    result.answers = boundary ? { boundary } : {};
+    assert.equal(await decideMilestoneBoundary(state, registry, controller.signal), "uncertain");
+  }
+  result.answers = { boundary: choice("merge", 0.8) };
+  for (const stopReason of ["error", "aborted"] as const) {
+    result.stopReason = stopReason;
+    assert.equal(await decideMilestoneBoundary(state, registry, controller.signal), "uncertain");
+  }
+  available = false;
+  const before = calls;
+  assert.equal(await decideMilestoneBoundary(state, registry, controller.signal), "uncertain");
+  assert.equal(calls, before);
 });
 
-test("Jev refreshes title-changing corrections", async () => {
-  const fetcher = (async () =>
-    new Response(
-      JSON.stringify({
-        answers: {
-          boundary: { type: "choice", choice: "refresh", confidence: 0.8 },
-        },
-      }),
-    )) as typeof fetch;
+test("Pi rolls back failed persisted entries before a checkpoint retry", (t) => {
+  const directory = mkdtempSync(join(process.cwd(), ".minimap-test-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const manager = SessionManager.create(process.cwd(), directory);
+  manager.appendMessage({ role: "user", content: "Check persistence", timestamp: 1 });
+  const branch = manager.getBranch();
+  const entries = manager.getEntries();
+  const file = manager.getSessionFile()!;
+  const persisted = readFileSync(file, "utf8");
 
-  assert.equal(
-    await decideMilestoneBoundary(
-      {
-        currentMilestone: "Add remote-service session cache",
-        newActivity: [
-          "Reject the remote service and use process-local storage instead.",
-        ],
-      },
-      { apiKey: "test-key", fetcher },
-    ),
-    "refresh",
-  );
+  assert.throws(() => manager.appendCustomEntry("minimap-state", {
+    toJSON() { throw new Error("checkpoint serialization failed"); },
+  }), /checkpoint serialization failed/);
+  assert.deepEqual(manager.getBranch(), branch);
+  assert.deepEqual(manager.getEntries(), entries);
+  assert.equal(readFileSync(file, "utf8"), persisted);
+
+  manager.appendCustomEntry("minimap-state", { retry: true });
+  assert.equal(manager.getBranch().at(-1)?.parentId, branch.at(-1)?.id);
+  assert.equal(manager.getEntries().length, entries.length + 1);
 });
 
-test("Jev falls back when unavailable or uncertain", async () => {
-  const lowConfidence = (async () =>
-    new Response(
-      JSON.stringify({
-        answers: {
-          boundary: { type: "choice", choice: "merge", confidence: 0.59 },
-        },
-      }),
-    )) as typeof fetch;
-  const failed = (async () =>
-    new Response(null, { status: 500 })) as typeof fetch;
-  const state = {
-    currentMilestone: "Fix callback",
-    newActivity: ["Continue fix"],
+test("optional native Jev merges skip summaries and failures fall back", async (t) => {
+  type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+  const handlers = new Map<string, Handler>();
+  const manager = SessionManager.inMemory(process.cwd());
+  let completions = 0;
+  let classifications = 0;
+  let failed = false;
+  const reply = (text: string) => ({
+    role: "assistant" as const, content: [{ type: "text" as const, text }],
+    api: "test", provider: "test", model: "test", usage: usage(1, 1), stopReason: "stop" as const, timestamp: 1,
+  });
+  const ctx = {
+    mode: "rpc", hasUI: false, model: { contextWindow: 100 }, sessionManager: manager, isIdle: () => true,
+    getContextUsage: () => ({ tokens: 10, percent: 10, contextWindow: 100 }),
+    modelRegistry: {
+      findOfType: () => ({}),
+      classify: async (_model: unknown, _request: unknown, options: { signal: AbortSignal }) => {
+        classifications++;
+        assert.equal(options.signal.aborted, false);
+        return {
+          stopReason: failed ? "error" : "stop",
+          answers: { boundary: { type: "choice", choice: "merge", confidence: 0.8, probabilities: { merge: 0.8 } } },
+        };
+      },
+      complete: async () => { completions++; return reply("STEP CURRENT+NEW | Implement callback validation"); },
+    },
+  } as unknown as ExtensionContext;
+  minimapExtension({
+    registerCommand: () => {}, registerShortcut: () => {},
+    on: (event: string, handler: Handler) => handlers.set(event, handler),
+    appendEntry: (type: string, data: unknown) => manager.appendCustomEntry(type, data),
+  } as unknown as ExtensionAPI);
+  manager.appendMessage({ role: "user", content: "Implement callback validation", timestamp: 1 });
+  const settle = async () => {
+    manager.appendMessage(reply("Verified callback validation"));
+    await handlers.get("agent_settled")!({}, ctx);
   };
-  let callsWithoutKey = 0;
-  const shouldNotRun = (async () => {
-    callsWithoutKey++;
-    return new Response(null, { status: 500 });
-  }) as typeof fetch;
+  await settle();
+  assert.equal(completions, 1);
+  assert.equal(classifications, 0);
 
-  assert.equal(
-    await decideMilestoneBoundary(state, { fetcher: shouldNotRun }),
-    "uncertain",
-  );
-  assert.equal(callsWithoutKey, 0);
-  assert.equal(
-    await decideMilestoneBoundary(state, {
-      apiKey: "test-key",
-      fetcher: lowConfidence,
-    }),
-    "uncertain",
-  );
-  assert.equal(
-    await decideMilestoneBoundary(state, {
-      apiKey: "test-key",
-      fetcher: failed,
-    }),
-    "uncertain",
-  );
+  process.env.PI_MINIMAP_JEV = "1";
+  t.after(() => { delete process.env.PI_MINIMAP_JEV; });
+  await settle();
+  assert.equal(classifications, 1);
+  assert.equal(completions, 1);
+  assert.equal(restoreSavedState(manager.getBranch()).open?.summary, "Implement callback validation");
+  failed = true;
+  await settle();
+  assert.equal(classifications, 2);
+  assert.equal(completions, 2);
+  assert.equal(collectStats(manager.getBranch()).summaryTokens, completions * 2);
 });
 
 test("collectStats separates agent and minimap usage", () => {
@@ -475,6 +497,26 @@ test("malformed persisted minimap entries are ignored", () => {
 
   assert.deepEqual(restoreSavedState(branch), { steps: [], open: undefined });
   assert.equal(collectStats(branch).summaryTokens, 0);
+});
+
+test("replay still replaces settled milestones from older checkpoints", () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const throughEntryId = manager.appendMessage({ role: "user", content: "Check replay", timestamp: 1 });
+  const context = { tokens: null, percent: null };
+  const callUsage = { ...usage(0, 0), cost: 0 };
+  const step = (summary: string): MinimapStep => ({
+    version: 1, throughEntryId, summary, tools: {}, decisions: [], errors: 0,
+    usage: callUsage, contextStart: context, contextEnd: context, createdAt: 1,
+  });
+  const checkpoint = (replaceCount: number, ...steps: MinimapStep[]) =>
+    manager.appendCustomEntry(STATE_ENTRY_TYPE, { version: 1, callUsage, revision: { replaceCount, steps } });
+
+  checkpoint(0, step("Keep first"), step("Replace second"));
+  checkpoint(1, step("Updated second"));
+  checkpoint(0, step("Append third"));
+  assert.deepEqual(restoreSavedState(manager.getBranch()).steps.map(({ summary }) => summary), [
+    "Keep first", "Updated second", "Append third",
+  ]);
 });
 
 test("long minimap text wraps fully instead of clipping", () => {
@@ -1529,7 +1571,6 @@ test("lifecycle reconciles on settlement and recovers update failures", async ()
   let completeCalls = 0;
   const completionOptions: unknown[] = [];
   let failAppend = false;
-  const rollbackIds: string[] = [];
   let resolveFirst = (_response: Completion) => {};
   const firstResponse = new Promise<Completion>((resolve) => {
     resolveFirst = resolve;
@@ -1544,19 +1585,7 @@ test("lifecycle reconciles on settlement and recovers update failures", async ()
     hasUI: true,
     model: { contextWindow: 100 },
     isIdle: () => idle,
-    sessionManager: {
-      getBranch: () => branch,
-      branch: (entryId: string) => {
-        rollbackIds.push(entryId);
-        branch = branch.slice(
-          0,
-          branch.findIndex((entry) => entry.id === entryId) + 1,
-        );
-      },
-      resetLeaf: () => {
-        branch = [];
-      },
-    },
+    sessionManager: { getBranch: () => branch },
     modelRegistry: {
       complete: async (...args: unknown[]) => {
         if (!idle) throw new Error("settled handler ran while active");
@@ -1596,11 +1625,11 @@ test("lifecycle reconciles on settlement and recovers update failures", async ()
         customType: type,
         data,
       } as SessionEntry;
-      branch.push(entry);
       if (failAppend && (data as { callUsage: { totalTokens: number } }).callUsage.totalTokens) {
         failAppend = false;
         throw new Error("persistence failed");
       }
+      branch.push(entry);
       appended.push({ branch: branchName, type, data });
     },
   } as unknown as ExtensionAPI;
@@ -1673,7 +1702,6 @@ test("lifecycle reconciles on settlement and recovers update failures", async ()
   failAppend = true;
   await settle({}, ctx);
   assert.equal(branch.at(-1)?.type, "custom");
-  assert.deepEqual(rollbackIds, [branch.at(-1)?.id]);
   assert.equal(completeCalls, 4);
   branch = [...branch, userEntry("b4", "Continue branch B", "b3")];
   contextTokens = 20;
@@ -2158,11 +2186,11 @@ test("steering and handback retain rows and retry billed live checkpoints", asyn
     registerCommand: () => {},
     registerShortcut: (key: string, options: { handler: () => void }) => shortcuts.set(key, options.handler),
     appendEntry: (type: string, data: { callUsage: { totalTokens: number } }) => {
-      manager.appendCustomEntry(type, data);
       if (failCheckpoint && data.callUsage.totalTokens) {
         failCheckpoint = false;
-        throw new Error("checkpoint failed after leaf mutation");
+        throw new Error("checkpoint failed");
       }
+      manager.appendCustomEntry(type, data);
     },
   } as unknown as ExtensionAPI;
   minimapExtension(pi);
@@ -2368,8 +2396,8 @@ test("Current infers user titles, refines without tools or rows, and replays evi
     on: (event: string, handler: Handler) => handlers.set(event, handler), registerCommand: () => {},
     registerShortcut: (key: string, options: { handler: () => void }) => shortcuts.set(key, options.handler),
     appendEntry: (type: string, data: unknown) => {
+      if (failRefinement) { failRefinement = false; throw new Error("refinement append failed"); }
       manager.appendCustomEntry(type, data);
-      if (failRefinement) { failRefinement = false; throw new Error("refinement append failed after leaf mutation"); }
     },
   } as unknown as ExtensionAPI);
   const rows = () => {

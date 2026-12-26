@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { SUMMARY_SYSTEM_PROMPT } from "../extensions/minimap.ts";
+import { SUMMARY_SYSTEM_PROMPT } from "../extensions/minimap/summary.ts";
 
 import {
   evaluateOutput,
